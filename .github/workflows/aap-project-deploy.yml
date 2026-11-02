@@ -85,6 +85,9 @@ jobs:
           fi
 
       - name: Deploy to AAP
+        env:
+          CONTROLLER_REQUEST_TIMEOUT: "60"
+          AAP_REQUEST_TIMEOUT: "60"
         run: |
           source ~/.bashrc
           conda activate ansible
