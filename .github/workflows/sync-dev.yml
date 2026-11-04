@@ -1,0 +1,96 @@
+---
+name: Sync dev with main
+
+# Reusable workflow that brings dev back in line with main after a release.
+#
+# dev -> main PRs are merged with a merge commit, which leaves dev "behind"
+# main by that merge commit. This workflow runs on every push to main and
+# moves dev forward:
+#   - fast-forward when dev has not changed since the release (normal case)
+#   - merge main into dev when dev has new commits (merge commit on dev)
+#
+# When dev is protected by a ruleset that requires a PR, the push is made with
+# a repo deploy key that is listed as a ruleset bypass actor. The calling repo
+# stores the deploy key's private half in the DEV_SYNC_DEPLOY_KEY secret; the
+# ao_ansible.general.github role (tasks_from: repo_dev_sync) sets both up.
+#
+# If dev is not protected, omit deploy_key and the push is made with
+# GITHUB_TOKEN instead. The calling workflow must then grant
+# `permissions: contents: write`.
+on:
+  workflow_call:
+    inputs:
+      source_branch:
+        description: "Branch to sync from"
+        default: "main"
+        type: string
+      target_branch:
+        description: "Branch to bring up to date"
+        default: "dev"
+        type: string
+    secrets:
+      deploy_key:
+        description: "SSH private key of a write deploy key that can bypass the target branch ruleset (omit to push with GITHUB_TOKEN)"
+        required: false
+
+jobs:
+  sync:
+    name: Sync ${{ inputs.target_branch }} with ${{ inputs.source_branch }}
+    runs-on: self-hosted
+    # Never run two syncs of the same repo at once
+    concurrency:
+      group: sync-${{ github.repository }}-${{ inputs.target_branch }}
+      cancel-in-progress: false
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          # Empty when deploy_key is not passed; checkout then uses GITHUB_TOKEN
+          ssh-key: ${{ secrets.deploy_key }}
+
+      - name: Configure Git
+        run: |
+          git config user.name "ts-ao-automation"
+          git config user.email "ao-automation@tamu.edu"
+
+      - name: Merge source into target
+        id: merge
+        env:
+          SOURCE: ${{ inputs.source_branch }}
+          TARGET: ${{ inputs.target_branch }}
+        run: |
+          set -euo pipefail
+
+          # New repos: the workflow file lands on main before dev is created
+          if ! git ls-remote --exit-code --heads origin "$TARGET" > /dev/null; then
+            echo "::notice::$TARGET does not exist yet, nothing to sync"
+            echo "push=false" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+
+          git fetch origin "$SOURCE" "$TARGET"
+          git checkout -B "$TARGET" "origin/$TARGET"
+
+          if git merge-base --is-ancestor "origin/$SOURCE" HEAD; then
+            echo "::notice::$TARGET already contains $SOURCE, nothing to do"
+            echo "push=false" >> "$GITHUB_OUTPUT"
+          elif git merge-base --is-ancestor HEAD "origin/$SOURCE"; then
+            git merge --ff-only "origin/$SOURCE"
+            echo "::notice::Fast-forwarded $TARGET to $SOURCE"
+            echo "push=true" >> "$GITHUB_OUTPUT"
+          elif git merge --no-edit -m "Merge $SOURCE into $TARGET" "origin/$SOURCE"; then
+            echo "::notice::$TARGET had new commits; merged $SOURCE into it"
+            echo "push=true" >> "$GITHUB_OUTPUT"
+          else
+            git merge --abort || true
+            echo "::error::$SOURCE does not merge cleanly into $TARGET. Open a $SOURCE -> $TARGET PR and resolve the conflicts by hand."
+            exit 1
+          fi
+
+      - name: Push target branch
+        if: steps.merge.outputs.push == 'true'
+        env:
+          TARGET: ${{ inputs.target_branch }}
+        run: git push origin "HEAD:refs/heads/$TARGET"
