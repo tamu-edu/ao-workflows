@@ -1,22 +1,39 @@
 ---
 name: Sync dev with main
 
-# Reusable workflow that brings dev back in line with main after a release.
+# Reusable workflow that merges main back into dev every time main changes,
+# so dev always contains everything in main (team git flow standard).
 #
-# dev -> main PRs are merged with a merge commit, which leaves dev "behind"
-# main by that merge commit. This workflow runs on every push to main and
-# moves dev forward:
-#   - fast-forward when dev has not changed since the release (normal case)
-#   - merge main into dev when dev has new commits (merge commit on dev)
+# Runs on every push to main (release merges and hotfix merges):
+#   - main already in dev: nothing to do
+#   - dev has not moved since main was last synced (the normal case right
+#     after a dev -> main release): fast-forward dev to main
+#   - dev has new commits (usually after a hotfix): merge main into dev with
+#     a merge commit and push it straight to dev, no PR
+#   - the merge conflicts: push main to the sync branch (sync/main-to-dev),
+#     open or update a PR from it into dev, label it sync-conflict, request
+#     review from the author of the change on main and from reviewer_team,
+#     and fail the run. A developer resolves the conflicts on the sync
+#     branch and merges the PR normally.
 #
-# When dev is protected by a ruleset that requires a PR, the push is made with
-# a repo deploy key that is listed as a ruleset bypass actor. The calling repo
-# stores the deploy key's private half in the DEV_SYNC_DEPLOY_KEY secret; the
-# ao_ansible.general.github role (tasks_from: repo_dev_sync) sets both up.
+# Authentication
+#   Pushes (dev and the sync branch) use a repo deploy key listed as a bypass
+#   actor on the dev ruleset. The calling repo stores the key's private half
+#   in the DEV_SYNC_DEPLOY_KEY secret; the ao_ansible.general.github role
+#   (tasks_from: repo_dev_sync) sets both up. If dev is not protected, omit
+#   deploy_key and pushes use GITHUB_TOKEN (needs contents: write).
 #
-# If dev is not protected, omit deploy_key and the push is made with
-# GITHUB_TOKEN instead. The calling workflow must then grant
-# `permissions: contents: write`.
+#   The PR, label, comments and review requests use GITHUB_TOKEN. The calling
+#   job must grant:
+#     permissions:
+#       contents: read          # write if deploy_key is omitted
+#       pull-requests: write
+#       issues: write           # labels and PR comments
+#
+#   GitHub does not start workflows for PRs opened with GITHUB_TOKEN, so CI
+#   on the sync PR starts with the first push that resolves the conflicts.
+#   Team review requests are best-effort (the team is also @-mentioned in
+#   the PR body).
 on:
   workflow_call:
     inputs:
@@ -27,6 +44,18 @@ on:
       target_branch:
         description: "Branch to bring up to date"
         default: "dev"
+        type: string
+      sync_branch:
+        description: "Branch used to resolve conflicts in a PR"
+        default: "sync/main-to-dev"
+        type: string
+      conflict_label:
+        description: "Label added to the conflict PR"
+        default: "sync-conflict"
+        type: string
+      reviewer_team:
+        description: "Team slug asked to review the conflict PR (empty for none)"
+        default: ""
         type: string
     secrets:
       deploy_key:
@@ -41,6 +70,11 @@ jobs:
     concurrency:
       group: sync-${{ github.repository }}-${{ inputs.target_branch }}
       cancel-in-progress: false
+
+    env:
+      SOURCE: ${{ inputs.source_branch }}
+      TARGET: ${{ inputs.target_branch }}
+      SYNC: ${{ inputs.sync_branch }}
 
     steps:
       - name: Checkout repository
@@ -57,16 +91,13 @@ jobs:
 
       - name: Merge source into target
         id: merge
-        env:
-          SOURCE: ${{ inputs.source_branch }}
-          TARGET: ${{ inputs.target_branch }}
         run: |
           set -euo pipefail
 
           # New repos: the workflow file lands on main before dev is created
           if ! git ls-remote --exit-code --heads origin "$TARGET" > /dev/null; then
             echo "::notice::$TARGET does not exist yet, nothing to sync"
-            echo "push=false" >> "$GITHUB_OUTPUT"
+            echo "result=none" >> "$GITHUB_OUTPUT"
             exit 0
           fi
 
@@ -75,22 +106,182 @@ jobs:
 
           if git merge-base --is-ancestor "origin/$SOURCE" HEAD; then
             echo "::notice::$TARGET already contains $SOURCE, nothing to do"
-            echo "push=false" >> "$GITHUB_OUTPUT"
+            echo "result=none" >> "$GITHUB_OUTPUT"
           elif git merge-base --is-ancestor HEAD "origin/$SOURCE"; then
             git merge --ff-only "origin/$SOURCE"
             echo "::notice::Fast-forwarded $TARGET to $SOURCE"
-            echo "push=true" >> "$GITHUB_OUTPUT"
-          elif git merge --no-edit -m "Merge $SOURCE into $TARGET" "origin/$SOURCE"; then
+            echo "result=push" >> "$GITHUB_OUTPUT"
+          elif git merge --no-ff --no-edit -m "Merge $SOURCE into $TARGET" "origin/$SOURCE"; then
             echo "::notice::$TARGET had new commits; merged $SOURCE into it"
-            echo "push=true" >> "$GITHUB_OUTPUT"
+            echo "result=push" >> "$GITHUB_OUTPUT"
           else
             git merge --abort || true
-            echo "::error::$SOURCE does not merge cleanly into $TARGET. Open a $SOURCE -> $TARGET PR and resolve the conflicts by hand."
-            exit 1
+            echo "::warning::$SOURCE does not merge cleanly into $TARGET; opening a PR from $SYNC"
+            echo "result=conflict" >> "$GITHUB_OUTPUT"
           fi
 
       - name: Push target branch
-        if: steps.merge.outputs.push == 'true'
-        env:
-          TARGET: ${{ inputs.target_branch }}
+        if: steps.merge.outputs.result == 'push'
         run: git push origin "HEAD:refs/heads/$TARGET"
+
+      - name: Find open sync PR
+        id: find_pr
+        if: steps.merge.outputs.result == 'conflict'
+        uses: actions/github-script@v7
+        with:
+          script: |
+            const { owner, repo } = context.repo;
+            const { data: prs } = await github.rest.pulls.list({
+              owner, repo, state: 'open',
+              head: `${owner}:${process.env.SYNC}`,
+              base: process.env.TARGET,
+            });
+            core.setOutput('number', prs.length ? String(prs[0].number) : '');
+
+      - name: Update sync branch
+        id: sync_branch
+        if: steps.merge.outputs.result == 'conflict'
+        env:
+          PR_NUMBER: ${{ steps.find_pr.outputs.number }}
+        run: |
+          set -euo pipefail
+          source_sha=$(git rev-parse "origin/$SOURCE")
+
+          if ! git ls-remote --exit-code --heads origin "$SYNC" > /dev/null; then
+            git push origin "$source_sha:refs/heads/$SYNC"
+            echo "::notice::Created $SYNC at $SOURCE"
+            state=created
+          else
+            git fetch origin "$SYNC"
+            if git merge-base --is-ancestor "origin/$SYNC" "origin/$SOURCE"; then
+              # No resolution work on it yet: move it up to the new source
+              git push origin "$source_sha:refs/heads/$SYNC"
+              echo "::notice::Updated $SYNC to $SOURCE"
+              state=updated
+            elif [ -z "$PR_NUMBER" ]; then
+              # Left over from an earlier, finished sync: start over
+              git push --force origin "$source_sha:refs/heads/$SYNC"
+              echo "::notice::Reset stale $SYNC to $SOURCE"
+              state=created
+            else
+              # Someone is resolving conflicts on it; don't touch their work
+              echo "::warning::$SYNC has resolution commits; left as is"
+              state=diverged
+            fi
+          fi
+          echo "state=$state" >> "$GITHUB_OUTPUT"
+
+      - name: Open or update sync PR
+        id: pr
+        if: steps.merge.outputs.result == 'conflict'
+        uses: actions/github-script@v7
+        env:
+          PR_NUMBER: ${{ steps.find_pr.outputs.number }}
+          SYNC_STATE: ${{ steps.sync_branch.outputs.state }}
+          LABEL: ${{ inputs.conflict_label }}
+          TEAM: ${{ inputs.reviewer_team }}
+        with:
+          script: |
+            const { owner, repo } = context.repo;
+            const { SOURCE, TARGET, SYNC, LABEL, TEAM, SYNC_STATE } = process.env;
+            const runUrl = `${context.serverUrl}/${owner}/${repo}/actions/runs/${context.runId}`;
+            const sha = context.sha.substring(0, 7);
+            let number = Number(process.env.PR_NUMBER || 0);
+
+            const steps = [
+              '```bash',
+              'git fetch origin',
+              `git switch ${SYNC}`,
+              'git pull',
+              `git merge origin/${TARGET}   # resolve the conflicts, then commit`,
+              'git push',
+              '```',
+            ].join('\n');
+
+            if (!number) {
+              const body = [
+                `\`${SOURCE}\` (${sha}) does not merge cleanly into \`${TARGET}\`, so the [automatic sync](${runUrl}) stopped.`,
+                '',
+                `\`${SYNC}\` holds \`${SOURCE}\`. Resolve the conflicts on it:`,
+                '',
+                steps,
+                '',
+                `Then get the usual approval and merge this PR with a **merge commit**.`,
+                `Don't use GitHub's **Resolve conflicts** button on a \`${SOURCE}\` → \`${TARGET}\` PR.`,
+                '',
+                'CI starts with your first push to this branch.',
+                TEAM ? `\ncc @${owner}/${TEAM}` : '',
+              ].join('\n');
+              const { data: pr } = await github.rest.pulls.create({
+                owner, repo, head: SYNC, base: TARGET,
+                title: `Sync ${SOURCE} into ${TARGET} (conflicts)`,
+                body,
+              });
+              number = pr.number;
+              core.notice(`Opened sync PR #${number}`);
+            } else {
+              const note = SYNC_STATE === 'diverged'
+                ? `\`${SYNC}\` already has resolution commits, so it was not moved. Merge \`origin/${SOURCE}\` into it as well before merging this PR.`
+                : `\`${SYNC}\` was moved up to \`${SOURCE}\`.`;
+              await github.rest.issues.createComment({
+                owner, repo, issue_number: number,
+                body: `\`${SOURCE}\` changed again (${sha}) and still conflicts with \`${TARGET}\` ([run](${runUrl})). ${note}`,
+              });
+              core.notice(`Updated sync PR #${number}`);
+            }
+
+            // Label, created on first use
+            try {
+              await github.rest.issues.getLabel({ owner, repo, name: LABEL });
+            } catch (e) {
+              if (e.status !== 404) throw e;
+              await github.rest.issues.createLabel({
+                owner, repo, name: LABEL, color: 'd93f0b',
+                description: `${SOURCE} -> ${TARGET} sync needs conflicts resolved`,
+              });
+            }
+            await github.rest.issues.addLabels({ owner, repo, issue_number: number, labels: [LABEL] });
+
+            // Reviewers: author of the change that reached the source branch
+            const users = new Set();
+            try {
+              const { data: prs } = await github.rest.repos.listPullRequestsAssociatedWithCommit({
+                owner, repo, commit_sha: context.sha,
+              });
+              for (const p of prs) {
+                if (p.merged_at && p.user && p.user.type === 'User') users.add(p.user.login);
+              }
+            } catch (e) {
+              core.warning(`Could not look up the PR for ${sha}: ${e.message}`);
+            }
+            if (!users.size && context.actor && !context.actor.endsWith('[bot]')) {
+              users.add(context.actor);
+            }
+            if (users.size) {
+              try {
+                await github.rest.pulls.requestReviewers({
+                  owner, repo, pull_number: number, reviewers: [...users],
+                });
+              } catch (e) {
+                core.warning(`Could not request review from ${[...users].join(', ')}: ${e.message}`);
+              }
+            }
+            if (TEAM) {
+              try {
+                await github.rest.pulls.requestReviewers({
+                  owner, repo, pull_number: number, team_reviewers: [TEAM],
+                });
+              } catch (e) {
+                core.warning(`Could not request review from team ${TEAM}: ${e.message}`);
+              }
+            }
+
+            core.setOutput('url', `${context.serverUrl}/${owner}/${repo}/pull/${number}`);
+
+      - name: Report conflict
+        if: steps.merge.outputs.result == 'conflict'
+        env:
+          PR_URL: ${{ steps.pr.outputs.url }}
+        run: |
+          echo "::error::$SOURCE does not merge cleanly into $TARGET. Resolve the conflicts on $SYNC: $PR_URL"
+          exit 1
